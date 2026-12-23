@@ -18,12 +18,32 @@ bcrypt = Bcrypt()
 def create_app():
     app = Flask(__name__, template_folder='templates')
     
-    db_password = quote_plus(os.getenv("DB_PASSWORD", ""))
+    db_user = 'LFqjhSUwpQs31RP.root'
+    db_password = quote_plus(os.getenv('DB_PASSWORD', ''))
+    db_host = 'gateway01.ap-northeast-1.prod.aws.tidbcloud.com'
+    db_port = 4000
+    db_name = 'supplynet'
+
     app.config['SQLALCHEMY_DATABASE_URI'] = (
-        f'mysql+pymysql://avnadmin:{db_password}'
-        f'@mysql-385dcef2-priyamjainofficial-5a14.a.aivencloud.com:25845/sndb'
+        f'mysql+pymysql://{db_user}:{db_password}@{db_host}:{db_port}/{db_name}'
     )
-    app.config['SECRET_KEY'] = os.getenv("SECRET_KEY", "some-secret-key")
+
+    app.config['SQLALCHEMY_ENGINE_OPTIONS'] = {
+    'connect_args': {
+        'ssl': {
+            'ca': r'C:\path\to\isrgrootx1.pem'
+        },
+        'ssl_verify_cert': True,
+        'ssl_verify_identity': True
+    },
+    'pool_pre_ping': True,
+    'pool_recycle': 300,
+    }
+
+   
+    #app.config['SQLALCHEMY_DATABASE_URI'] = 'sqlite:///./blueprints.db'
+    app.config['SECRET_KEY'] = 'some-secret-key'
+  
     app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
 
     # Initialize extensions with app context
