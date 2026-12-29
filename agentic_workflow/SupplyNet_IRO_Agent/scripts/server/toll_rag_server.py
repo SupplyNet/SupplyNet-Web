@@ -1,271 +1,193 @@
-"""Toll advisory + cost MCP server (port 8003).
-
-What changed vs. the original:
-  * Retrieval is real TF-IDF over tokenized title/tags/content (was raw substring matching).
-  * Plazas are keyed by city explicitly, so "Gwalior" can never accidentally match the Mehgaon bypass doc.
-  * Unknown cities are reported as unmatched. No invented Rs. 200 default; totals say if they are complete.
-  * Unknown vehicle types are rejected instead of silently halving the price.
-  * compare_toll_routes answers the reroute question: what does the detour cost vs the main route?
-  * Data can be replaced without code changes via TOLL_DATA_PATH (JSON list of advisories).
-
-NOTE: the built-in rates are demo data. Load real NHAI figures with TOLL_DATA_PATH before relying on totals.
-"""
+"""Match mapped toll nodes to OSRM routes. Prices require a dated, sourced tariff file."""
 
 import json
-import math
 import os
-import re
-from collections import Counter
-from typing import Dict, List, Literal, Optional
+from datetime import date
+from pathlib import Path
 
 from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, HttpUrl, ValidationError
 
-import SupplyNet_MCP.scripts.server.corridor as cor
+if __package__:
+    from . import mcp_utils
+else:  # Direct file launch from MCP clients
+    import mcp_utils
 
 mcp = FastMCP("TollRAGServer")
+OVERPASS = os.getenv("OVERPASS_URL", "https://overpass-api.de/api/interpreter")
 
-MAX_CITIES = 25
-MAX_QUERY_LEN = 300
-VEHICLE_MULTIPLIERS: Dict[str, float] = {"hcv": 1.0, "truck": 1.0, "heavy": 1.0, "lcv": 0.5, "light": 0.5}
-
-
-# ------------------------- models & data -------------------------
 
 class TollAdvisory(BaseModel):
     id: str
     title: str
-    city: str                       # plaza city; normalized with corridor.normalize
-    content: str
-    cost_hcv: int = Field(ge=0)
-    tags: List[str] = Field(default_factory=list)
-
-
-class SearchHit(BaseModel):
-    advisory: TollAdvisory
-    score: float
-
-
-class TollLine(BaseModel):
     city: str
-    advisory_id: str
-    plaza: str
-    cost_rs: int
+    content: str
+    tags: list[str] = Field(default_factory=list)
+    osm_node_id: int = Field(gt=0)
+    source_url: HttpUrl
+    valid_from: date
+    valid_until: date
+    cost_hcv: int | None = Field(default=None, ge=0)
+    rates_rs: dict[str, int] = Field(default_factory=dict)
 
 
-class TollEstimate(BaseModel):
-    vehicle_type: str
-    lines: List[TollLine]
-    known_total_rs: int
-    unmatched_cities: List[str]     # no plaza on file: NOT free, just unknown
-    complete: bool
-
-
-class TollComparison(BaseModel):
-    vehicle_type: str
-    main: TollEstimate
-    alternate: TollEstimate
-    difference_rs: int              # alternate - main (negative = alternate is cheaper)
-    cheaper: Literal["main", "alternate", "tie", "unknown"]
-    comparable: bool
-    note: Optional[str] = None
-
-
-DEFAULT_ADVISORIES = [
-    TollAdvisory(id="KB-TOLL-01", title="NH-44 Gwalior - Jhansi Toll Corridor Rates", city="gwalior", cost_hcv=385,
-                 content="For 4-axle to 6-axle Heavy Commercial Vehicles (HCV/Trucks), the toll fee at Gwalior Toll Plaza "
-                         "is Rs. 385. FASTag lane 3 and 4 are operational 24/7. Cash payments incur a 100% penalty rate.",
-                 tags=["gwalior", "nh-44", "jhansi", "hcv", "truck", "rate", "fastag"]),
-    TollAdvisory(id="KB-TOLL-02", title="Mehgaon Bypass Highway Circular (State Highway 19)", city="mehgaon", cost_hcv=140,
-                 content="State Highway 19 via Mehgaon and Bhind serves as an approved commercial bypass during NH-44 "
-                         "disruptions in Gwalior. The Mehgaon toll booth charges Rs. 140 for multi-axle trucks. Road weight "
-                         "clearance is rated up to 40 metric tons.",
-                 tags=["mehgaon", "bhind", "bypass", "detour", "sh-19", "gwalior", "toll"]),
-    TollAdvisory(id="KB-TOLL-03", title="Agra - Gwalior Expressway Toll Charges", city="agra", cost_hcv=420,
-                 content="Toll rate for heavy trucks at Agra Plaza on NH-44 is Rs. 420. Dynamic tolling applies during peak "
-                         "rush hours (08:00 to 11:00 AM). Ensure minimum FASTag balance of Rs. 1,000.",
-                 tags=["agra", "gwalior", "expressway", "hcv", "truck", "fastag"]),
-    TollAdvisory(id="KB-TOLL-04", title="Nagpur Outer Ring Road Toll Advisory", city="nagpur", cost_hcv=260,
-                 content="Commercial vehicles bypassing Nagpur city center via Outer Ring Road pay a flat toll fee of Rs. 260. "
-                         "Overloaded trucks exceeding axle load limits will be turned back at weighbridge #2.",
-                 tags=["nagpur", "ring road", "weighbridge", "toll", "hcv", "truck"]),
-    TollAdvisory(id="KB-TOLL-05", title="Visakhapatnam Port Highway Toll & Entry Policy", city="visakhapatnam", cost_hcv=310,
-                 content="Port entry highway toll at Visakhapatnam for freight trucks is Rs. 310. RFID gate scanning is "
-                         "mandatory. Container trucks must present valid e-way bill documentation at checkpost.",
-                 tags=["visakhapatnam", "port", "freight", "truck", "toll", "e-way"]),
-]
-
-
-def _load_advisories() -> List[TollAdvisory]:
+def _advisories() -> list[TollAdvisory]:
     path = os.getenv("TOLL_DATA_PATH")
     if not path:
-        return DEFAULT_ADVISORIES
-    with open(path, encoding="utf-8") as f:
-        return [TollAdvisory(**row) for row in json.load(f)]
+        return []
+    try:
+        contents = Path(path).read_text(encoding="utf-8-sig")
+        rows = json.loads(contents)
+    except (OSError, ValueError) as error:
+        raise ToolError("Could not read the toll tariff JSON file.") from error
+    if not isinstance(rows, list):
+        raise ToolError("The tariff file must contain a list of records.")
+
+    today = date.today()
+    active = []
+    seen_nodes = set()
+    for row in rows:
+        try:
+            advisory = TollAdvisory.model_validate(row)
+        except ValidationError as error:
+            raise ToolError("A tariff record has missing or invalid fields.") from error
+        if not advisory.valid_from <= today <= advisory.valid_until:
+            continue
+        if advisory.osm_node_id in seen_nodes:
+            raise ToolError("Multiple active tariffs use the same OSM node.")
+        if any(rate < 0 for rate in advisory.rates_rs.values()):
+            raise ToolError("Tariff rates cannot be negative.")
+        seen_nodes.add(advisory.osm_node_id)
+        active.append(advisory)
+    return active
 
 
-ADVISORIES: List[TollAdvisory] = _load_advisories()
-BY_CITY: Dict[str, List[TollAdvisory]] = {}
-for _a in ADVISORIES:
-    BY_CITY.setdefault(cor.normalize(_a.city), []).append(_a)
+def _match_count(hit: tuple[int, TollAdvisory]) -> int:
+    count, _ = hit
+    return count
 
 
-# ------------------------- retrieval (TF-IDF) -------------------------
-
-_STOP = {"the", "a", "an", "and", "or", "of", "for", "to", "in", "on", "at", "by", "via", "is", "are", "be", "with",
-         "what", "how", "much", "does", "do", "rs", "from", "any", "which", "that", "this", "it"}
-_SYN = {"trucks": "truck", "hcvs": "hcv", "heavy": "hcv", "vizag": "visakhapatnam", "vishakhapatnam": "visakhapatnam",
-        "fees": "fee", "rates": "rate", "charges": "toll", "charge": "toll", "tolls": "toll",
-        "detours": "detour", "bypasses": "bypass", "cost": "toll", "price": "toll"}
-
-
-def _tokens(text: str) -> List[str]:
-    out = []
-    for tok in re.findall(r"[a-z0-9]+(?:-[a-z0-9]+)*", text.lower()):
-        for part in ([tok] + tok.split("-")) if "-" in tok else [tok]:
-            part = _SYN.get(part, part)
-            if part not in _STOP:
-                out.append(part)
-    return out
-
-
-def _build_index(docs: List[TollAdvisory]):
-    tfs: List[Counter] = []
-    for d in docs:
-        tf: Counter = Counter()
-        for t in _tokens(d.title) + _tokens(d.city):
-            tf[t] += 3
-        for tag in d.tags:
-            for t in _tokens(tag):
-                tf[t] += 2
-        for t in _tokens(d.content):
-            tf[t] += 1
-        tfs.append(tf)
-    n = len(docs)
-    df: Counter = Counter()
-    for tf in tfs:
-        df.update(tf.keys())
-    idf = {t: math.log((n + 1) / (c + 0.5)) + 1 for t, c in df.items()}
-    return tfs, idf
-
-
-_TFS, _IDF = _build_index(ADVISORIES)
-
-
-def search(query: str, top_k: int = 3) -> List[SearchHit]:
-    query = (query or "").strip()
-    if not query:
-        raise ToolError("Query must be non-empty.")
-    if len(query) > MAX_QUERY_LEN:
-        raise ToolError(f"Query too long (max {MAX_QUERY_LEN} chars).")
-    q = set(_tokens(query))
+def _search(query: str, top_k: int) -> list[TollAdvisory]:
+    query_words = set(mcp_utils.words(query))
+    if not query_words or len(query) > 300 or not 1 <= top_k <= 25:
+        raise ToolError("Provide a search term and request 1–25 hits.")
+    advisories = _advisories()
+    if not advisories:
+        raise ToolError("No current tariff advisories. Configure TOLL_DATA_PATH.")
     hits = []
-    for doc, tf in zip(ADVISORIES, _TFS):
-        score = sum(_IDF[t] * tf[t] / (tf[t] + 1.5) for t in q if t in tf)
-        if score > 0:
-            hits.append(SearchHit(advisory=doc, score=round(score, 3)))
-    hits.sort(key=lambda h: h.score, reverse=True)
-    return hits[:max(1, min(top_k, 10))]
+    for advisory in advisories:
+        text = " ".join([advisory.title, advisory.city, advisory.content, *advisory.tags])
+        count = len(query_words.intersection(mcp_utils.words(text)))
+        if count:
+            hits.append((count, advisory))
+
+    hits.sort(key=_match_count, reverse=True)
+    return [advisory for _, advisory in hits[:top_k]]
 
 
-# ------------------------- cost logic -------------------------
-
-def _multiplier(vehicle_type: str) -> float:
-    v = (vehicle_type or "").strip().lower()
-    if v not in VEHICLE_MULTIPLIERS:
-        raise ToolError(f"Unsupported vehicle_type '{vehicle_type}'. Use one of: {', '.join(sorted(VEHICLE_MULTIPLIERS))}.")
-    return VEHICLE_MULTIPLIERS[v]
+@mcp.tool(output_schema=None)
+async def search_toll_advisories(query: str, top_k: int = 3) -> str:
+    """Return matching tariff records with their source URLs and validity dates."""
+    return mcp_utils.raw_text(_search(query, top_k))
 
 
-def _estimate(route_cities: List[str], vehicle_type: str) -> TollEstimate:
-    if not route_cities:
-        raise ToolError("route_cities must not be empty.")
-    if len(route_cities) > MAX_CITIES:
-        raise ToolError(f"Too many cities (max {MAX_CITIES}).")
-    mult = _multiplier(vehicle_type)
-    lines, unmatched, seen = [], [], set()
-    for city in route_cities:
-        key = cor.normalize(city)
-        if not key or key in seen:
-            continue
-        seen.add(key)
-        plazas = BY_CITY.get(key)
-        if not plazas:
-            unmatched.append(cor.display_name(city))
-            continue
-        for a in plazas:
-            lines.append(TollLine(city=key.title(), advisory_id=a.id, plaza=a.title,
-                                  cost_rs=int(round(a.cost_hcv * mult))))
-    return TollEstimate(vehicle_type=vehicle_type.strip().lower(), lines=lines,
-                        known_total_rs=sum(l.cost_rs for l in lines),
-                        unmatched_cities=unmatched, complete=not unmatched)
-
-
-def render_hits(query: str, hits: List[SearchHit]) -> str:
-    if not hits:
-        return f"No toll advisories match '{query}'. Standard NHAI rates apply."
-    out = [f"=== Toll advisories for '{query}' ==="]
-    for h in hits:
-        a = h.advisory
-        out += [f"[{a.id}] {a.title} (score {h.score})", f"  {a.content}", f"  HCV toll: Rs. {a.cost_hcv}"]
-    return "\n".join(out)
-
-
-def render_estimate(e: TollEstimate) -> str:
-    out = [f"=== TOLL COST ESTIMATE ({e.vehicle_type.upper()}) ==="]
-    out += [f"- {l.city} ({l.advisory_id}): Rs. {l.cost_rs}" for l in e.lines]
-    out.append(f"Known total: Rs. {e.known_total_rs}" + ("" if e.complete else "  (INCOMPLETE)"))
-    if e.unmatched_cities:
-        out.append("No plaza data for: " + ", ".join(e.unmatched_cities))
-    return "\n".join(out)
-
-
-# ------------------------- tools -------------------------
-
-@mcp.tool()
-async def search_toll_advisories(query: str, top_k: int = 3) -> List[SearchHit]:
-    """TF-IDF search over toll plaza advisories, FASTag rules and highway detour regulations."""
-    return search(query, top_k)
-
-
-@mcp.tool()
+@mcp.tool(output_schema=None)
 async def search_toll_advisories_summary(query: str, top_k: int = 3) -> str:
-    """Same as search_toll_advisories but rendered as text, for display/logging only."""
-    return render_hits(query, search(query, top_k))
+    """Compatibility alias returning the original records."""
+    return mcp_utils.raw_text(_search(query, top_k))
 
 
-@mcp.tool()
-async def calculate_toll_cost(route_cities: List[str], vehicle_type: str = "hcv") -> TollEstimate:
-    """Toll estimate for the plazas of the given cities. Cities without plaza data are listed as
-    unmatched and the result is flagged complete=false (they are unknown, not free)."""
-    return _estimate(route_cities, vehicle_type)
+async def _booths(bounds: list[float], nodes: list[int]) -> list[dict]:
+    if len(bounds) != 4 or not nodes or len(nodes) > 250000:
+        raise ToolError("OSRM node IDs and a route bounding box are required.")
+    south, west, north, east = bounds
+    if (
+        not (-90 <= south <= north <= 90 and -180 <= west <= east <= 180)
+        or (north - south) * (east - west) > 500
+    ):
+        raise ToolError("Invalid or oversized route bounds.")
+    query = (
+        f'[out:json][timeout:12];node["barrier"="toll_booth"]({south},{west},{north},{east});out body;'
+    )
+    data = await mcp_utils.fetch(OVERPASS, {"data": query})
+    if data.get("remark") or not isinstance(data.get("elements"), list):
+        raise ToolError("Incomplete Overpass response.")
+    booths_by_id = {booth["id"]: booth for booth in data["elements"]}
+    matches = []
+    for node_id in dict.fromkeys(nodes):
+        if node_id in booths_by_id:
+            matches.append(booths_by_id[node_id])
+    return matches
 
 
-@mcp.tool()
-async def calculate_toll_cost_summary(route_cities: List[str], vehicle_type: str = "hcv") -> str:
-    """Same as calculate_toll_cost but rendered as text, for display/logging only."""
-    return render_estimate(_estimate(route_cities, vehicle_type))
+async def _records(route_cities, vehicle_type, nodes=None, bounds=None):
+    mcp_utils.locations(route_cities)
+    vehicle = mcp_utils.clean(vehicle_type).lower()
+    if (nodes is None) != (bounds is None):
+        raise ToolError("Supply both route_nodes and bounds.")
+    if nodes is None:
+        if len(route_cities) < 2:
+            raise ToolError("Provide at least two route locations.")
+        points = [await mcp_utils.geocode(city) for city in route_cities]
+        response = await mcp_utils.roads(points, alternatives=False)
+        road = response["routes"][0]
+        nodes = []
+        for leg in road["legs"]:
+            nodes.extend(leg["annotation"]["nodes"])
+        lon, lat = zip(*road["geometry"]["coordinates"])
+        bounds = [min(lat), min(lon), max(lat), max(lon)]
+    booths = await _booths(bounds, nodes)
+    tariffs = {advisory.osm_node_id: advisory for advisory in _advisories()}
+    records = []
+    for booth in booths:
+        tariff = tariffs.get(booth["id"])
+        price = None
+        tariff_record = None
+        if tariff is not None:
+            price = tariff.rates_rs.get(vehicle)
+            if price is None and vehicle == "hcv":
+                price = tariff.cost_hcv
+            tariff_record = tariff.model_dump(mode="json")
+        records.append(
+            {
+                "node": booth,
+                "tariff": tariff_record,
+                "vehicle_type": vehicle,
+                "cost_rs": price,
+            }
+        )
+    return records
 
 
-@mcp.tool()
-async def compare_toll_routes(main_route_cities: List[str], alternate_route_cities: List[str],
-                              vehicle_type: str = "hcv") -> TollComparison:
-    """Compare toll cost of the main route vs a detour (e.g. NH-44 via Gwalior vs SH-19 via Mehgaon)."""
-    main = _estimate(main_route_cities, vehicle_type)
-    alt = _estimate(alternate_route_cities, vehicle_type)
-    comparable = main.complete and alt.complete
-    diff = alt.known_total_rs - main.known_total_rs
-    cheaper = "unknown" if not comparable else "tie" if diff == 0 else "alternate" if diff < 0 else "main"
-    note = None if comparable else "One or both routes have cities with no plaza data; totals are lower bounds."
-    return TollComparison(vehicle_type=main.vehicle_type, main=main, alternate=alt, difference_rs=diff,
-                          cheaper=cheaper, comparable=comparable, note=note)
+@mcp.tool(output_schema=None)
+async def calculate_toll_cost(
+    route_cities: list[str],
+    vehicle_type: str = "hcv",
+    route_nodes: list[int] | None = None,
+    bounds: list[float] | None = None,
+) -> str:
+    """Return matched OSM nodes and available rates. Empty data does not establish free passage."""
+    records = await _records(route_cities, vehicle_type, route_nodes, bounds)
+    return mcp_utils.raw_text({"elements": records})
 
-import sys
+
+@mcp.tool(output_schema=None)
+async def calculate_toll_cost_summary(route_cities: list[str], vehicle_type: str = "hcv") -> str:
+    """Compatibility alias returning individual toll records."""
+    records = await _records(route_cities, vehicle_type)
+    return mcp_utils.raw_text({"elements": records})
+
+
+@mcp.tool(output_schema=None)
+async def compare_toll_routes(
+    main_route_cities: list[str], alternate_route_cities: list[str], vehicle_type: str = "hcv"
+) -> str:
+    """Return records for both inputs without calculating totals or choosing a route."""
+    main = await _records(main_route_cities, vehicle_type)
+    alternate = await _records(alternate_route_cities, vehicle_type)
+    return mcp_utils.raw_text({"main": main, "alternate": alternate})
+
 
 if __name__ == "__main__":
-    if "--stdio" in sys.argv:
-        mcp.run(transport="stdio")
-    else:
-        # Runs streamable HTTP server on port 8001
-        mcp.run(transport="streamable-http", port=8003)
+    mcp_utils.serve(mcp, "toll")
